@@ -11,9 +11,26 @@ import time
 import logging
 from typing import Optional, Tuple, List, Dict
 import traceback
-from ultralytics import YOLO
-from filterpy.kalman import KalmanFilter
-import lap
+try:
+    from ultralytics import YOLO
+    YOLO_AVAILABLE = True
+except ImportError:
+    YOLO_AVAILABLE = False
+    logger.warning("Ultralytics not available, using fallback detection")
+
+try:
+    from filterpy.kalman import KalmanFilter
+    FILTERPY_AVAILABLE = True
+except ImportError:
+    FILTERPY_AVAILABLE = False
+    logger.warning("FilterPy not available, using simplified tracking")
+
+try:
+    import lap
+    LAP_AVAILABLE = True
+except ImportError:
+    LAP_AVAILABLE = False
+    logger.warning("LAP not available, using greedy assignment")
 
 # ログ設定
 logging.basicConfig(
@@ -34,12 +51,16 @@ class YOLOv9Detector:
         
     def _init_model(self):
         """モデル初期化"""
-        try:
-            # YOLOv9またはYOLOv8モデルを使用
-            self.model = YOLO('yolov8n.pt')  # まずYOLOv8nで試行
-            logger.info("YOLOv8n model loaded successfully")
-        except Exception as e:
-            logger.error(f"Failed to load YOLO model: {e}")
+        if YOLO_AVAILABLE:
+            try:
+                # YOLOv9またはYOLOv8モデルを使用
+                self.model = YOLO('yolov8n.pt')  # まずYOLOv8nで試行
+                logger.info("YOLOv8n model loaded successfully")
+            except Exception as e:
+                logger.error(f"Failed to load YOLO model: {e}")
+                self.model = None
+        else:
+            logger.warning("YOLO not available, using fallback detection")
             self.model = None
     
     def detect_persons(self, frame: np.ndarray) -> List[Dict]:
@@ -163,29 +184,39 @@ class BoTSORTTracker:
         
         # 予測フェーズ
         for track in self.tracks:
-            track['kalman'].predict()
-            predicted_state = track['kalman'].x[:4].flatten()
-            track['predicted_bbox'] = predicted_state
+            if track['kalman'] is not None:
+                track['kalman'].predict()
+                predicted_state = track['kalman'].x[:4].flatten()
+                track['predicted_bbox'] = predicted_state
+            else:
+                # シンプルな線形予測
+                track['predicted_bbox'] = track['bbox']
         
         # 関連付けフェーズ
         if self.tracks:
             cost_matrix = self._compute_cost_matrix(detections)
             
             if cost_matrix.size > 0:
-                row_indices, col_indices = lap.lapjv(cost_matrix, extend_cost=True)
+                if LAP_AVAILABLE:
+                    row_indices, col_indices = lap.lapjv(cost_matrix, extend_cost=True)
+                    matched_pairs = [(row, col) for row, col in enumerate(col_indices) if col >= 0]
+                else:
+                    # グリーディーアサインメント（フォールバック）
+                    matched_pairs = self._greedy_assignment(cost_matrix)
                 
                 matched_tracks = set()
                 matched_detections = set()
                 
-                for row, col in enumerate(col_indices):
-                    if col >= 0 and cost_matrix[row, col] < self.max_distance:
+                for row, col in matched_pairs:
+                    if cost_matrix[row, col] < self.max_distance:
                         # マッチした場合の更新
                         detection = detections[col]
                         track = self.tracks[row]
                         
-                        # カルマンフィルタ更新
-                        measurement = np.array(detection['bbox']).reshape(-1, 1)
-                        track['kalman'].update(measurement)
+                        # カルマンフィルタ更新（利用可能な場合）
+                        if track['kalman'] is not None:
+                            measurement = np.array(detection['bbox']).reshape(-1, 1)
+                            track['kalman'].update(measurement)
                         
                         # トラック情報更新
                         track['bbox'] = detection['bbox']
@@ -219,6 +250,23 @@ class BoTSORTTracker:
         self.tracks = [track for track in self.tracks if track['disappeared'] < self.max_disappeared]
         
         return self.tracks.copy()
+    
+    def _greedy_assignment(self, cost_matrix: np.ndarray) -> List[Tuple[int, int]]:
+        """グリーディーアサインメント（LAP利用不可時のフォールバック）"""
+        assignments = []
+        used_rows = set()
+        used_cols = set()
+        
+        # コストの小さい順にソート
+        indices = np.unravel_index(np.argsort(cost_matrix, axis=None), cost_matrix.shape)
+        
+        for row, col in zip(indices[0], indices[1]):
+            if row not in used_rows and col not in used_cols:
+                assignments.append((row, col))
+                used_rows.add(row)
+                used_cols.add(col)
+        
+        return assignments
     
     def _compute_cost_matrix(self, detections: List[Dict]) -> np.ndarray:
         """コスト行列計算"""
@@ -266,32 +314,36 @@ class BoTSORTTracker:
     
     def _create_new_track(self, detection: Dict):
         """新規トラック作成"""
-        # カルマンフィルタ初期化
-        kf = KalmanFilter(dim_x=8, dim_z=4)
+        # カルマンフィルタ初期化（利用可能な場合）
+        kf = None
+        if FILTERPY_AVAILABLE:
+            kf = KalmanFilter(dim_x=8, dim_z=4)
         
-        # 状態遷移行列 (位置 + 速度)
-        kf.F = np.array([[1, 0, 0, 0, 1, 0, 0, 0],
-                         [0, 1, 0, 0, 0, 1, 0, 0],
-                         [0, 0, 1, 0, 0, 0, 1, 0],
-                         [0, 0, 0, 1, 0, 0, 0, 1],
-                         [0, 0, 0, 0, 1, 0, 0, 0],
-                         [0, 0, 0, 0, 0, 1, 0, 0],
-                         [0, 0, 0, 0, 0, 0, 1, 0],
-                         [0, 0, 0, 0, 0, 0, 0, 1]])
-        
-        # 観測行列
-        kf.H = np.array([[1, 0, 0, 0, 0, 0, 0, 0],
-                         [0, 1, 0, 0, 0, 0, 0, 0],
-                         [0, 0, 1, 0, 0, 0, 0, 0],
-                         [0, 0, 0, 1, 0, 0, 0, 0]])
-        
-        # 共分散行列
-        kf.R *= 10.0
-        kf.Q *= 0.01
-        
-        # 初期状態
         bbox = detection['bbox']
-        kf.x = np.array([bbox[0], bbox[1], bbox[2], bbox[3], 0, 0, 0, 0]).reshape(-1, 1)
+        
+        if kf is not None:
+            # 状態遷移行列 (位置 + 速度)
+            kf.F = np.array([[1, 0, 0, 0, 1, 0, 0, 0],
+                             [0, 1, 0, 0, 0, 1, 0, 0],
+                             [0, 0, 1, 0, 0, 0, 1, 0],
+                             [0, 0, 0, 1, 0, 0, 0, 1],
+                             [0, 0, 0, 0, 1, 0, 0, 0],
+                             [0, 0, 0, 0, 0, 1, 0, 0],
+                             [0, 0, 0, 0, 0, 0, 1, 0],
+                             [0, 0, 0, 0, 0, 0, 0, 1]])
+            
+            # 観測行列
+            kf.H = np.array([[1, 0, 0, 0, 0, 0, 0, 0],
+                             [0, 1, 0, 0, 0, 0, 0, 0],
+                             [0, 0, 1, 0, 0, 0, 0, 0],
+                             [0, 0, 0, 1, 0, 0, 0, 0]])
+            
+            # 共分散行列
+            kf.R *= 10.0
+            kf.Q *= 0.01
+            
+            # 初期状態
+            kf.x = np.array([bbox[0], bbox[1], bbox[2], bbox[3], 0, 0, 0, 0]).reshape(-1, 1)
         
         track = {
             'id': self.next_id,
@@ -324,10 +376,14 @@ class SAM2Segmenter:
         """SAM2モデル初期化"""
         try:
             # SAM2は現在直接インストールが困難なので、
-            # Ultralytics SAMまたはフォールバックを使用
-            from ultralytics import SAM
-            self.model = SAM('sam_b.pt')
-            logger.info("SAM model loaded successfully")
+            # Ultralytics SAMを試行、失敗時はフォールバックを使用
+            try:
+                from ultralytics import SAM
+                self.model = SAM('sam_b.pt')
+                logger.info("SAM model loaded successfully")
+            except ImportError:
+                logger.warning("Ultralytics SAM not available, using advanced fallback")
+                self.model = None
         except Exception as e:
             logger.warning(f"SAM model loading failed, using fallback: {e}")
             self.model = None
@@ -363,9 +419,10 @@ class SAM2Segmenter:
         """SAMによるセグメンテーション"""
         try:
             # バウンディングボックスを指定してセグメンテーション
-            results = self.model.predict(frame, bboxes=bbox, verbose=False)
+            # SAMは通常(x1,y1,x2,y2)形式を期待
+            results = self.model.predict(frame, bboxes=[bbox], verbose=False)
             
-            if results and len(results) > 0 and results[0].masks is not None:
+            if results and len(results) > 0 and hasattr(results[0], 'masks') and results[0].masks is not None:
                 mask = results[0].masks.data[0].cpu().numpy()
                 return mask.astype(np.uint8) * 255
             else:
@@ -900,6 +957,5 @@ if __name__ == "__main__":
         server_name="0.0.0.0",
         server_port=7860,
         share=False,
-        show_error=True,
-        show_tips=True
+        show_error=True
     )
